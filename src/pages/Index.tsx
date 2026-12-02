@@ -13,6 +13,14 @@ import { toast } from "@/hooks/use-toast";
 import { LogOut, Play, RefreshCw, Volume2 } from "lucide-react";
 import { useTheme } from "@/contexts/ThemeContext";
 import { ThemeSelector } from "@/components/ThemeSelector";
+import { MonthSelector } from "@/components/MonthSelector";
+import {
+  MonthSelection,
+  formatMonthLabel,
+  getCurrentMonth,
+  getMonthKey,
+  isCurrentMonth,
+} from "@/lib/month";
 const CHRISTMAS_SOUND_URL = "/christmas-jingle-bells.mp3";
 
 interface PullRequest {
@@ -54,11 +62,110 @@ const SEARCH_PAGE_SIZE = 100;
 
 const toSearchDate = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
 
+const toLocalDateKey = (d: Date) => {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const buildMonthlyStats = (
+  allPRs: PullRequest[],
+  { year, month }: MonthSelection
+) => {
+  // Count PRs by creator
+  const creatorsMap = new Map<string, LeaderboardEntry>();
+  allPRs.forEach((pr: PullRequest) => {
+    const login = pr.user.login;
+    if (creatorsMap.has(login)) {
+      creatorsMap.get(login)!.prCount++;
+    } else {
+      creatorsMap.set(login, {
+        login,
+        avatar_url: pr.user.avatar_url,
+        prCount: 1,
+      });
+    }
+  });
+
+  // Sort by PR count
+  const sortedLeaderboard = Array.from(creatorsMap.values()).sort(
+    (a, b) => b.prCount - a.prCount
+  );
+
+  // Show everyone: top list descending, least busy list ascending
+  const topEntries = sortedLeaderboard;
+  const bottomEntries =
+    sortedLeaderboard.length > 1 ? [...sortedLeaderboard].reverse() : [];
+
+  // Calculate heatmap data for the selected month
+  const monthStart = new Date(year, month, 1);
+  const monthEnd = new Date(year, month + 1, 0);
+
+  const prCountByDate = new Map<string, number>();
+  allPRs.forEach((pr: PullRequest) => {
+    const createdAt = new Date(pr.created_at);
+    const dateKey = toLocalDateKey(createdAt);
+    prCountByDate.set(dateKey, (prCountByDate.get(dateKey) || 0) + 1);
+  });
+
+  // Build heatmap data structure (weeks x days)
+  const rawWeeks: { dayOfWeek: number; count: number; date: string }[][] = [];
+  const currentDate = new Date(monthStart);
+  let currentDays: { dayOfWeek: number; count: number; date: string }[] = [];
+
+  // Fill in empty days before the first day of month
+  const firstDayOfWeek = monthStart.getDay();
+  for (let i = 0; i < firstDayOfWeek; i++) {
+    currentDays.push({ dayOfWeek: i, count: 0, date: "" });
+  }
+
+  while (currentDate <= monthEnd) {
+    const dayOfWeek = currentDate.getDay();
+    const dateKey = toLocalDateKey(currentDate);
+    const count = prCountByDate.get(dateKey) || 0;
+
+    currentDays.push({
+      dayOfWeek,
+      count,
+      date: dateKey,
+    });
+
+    if (dayOfWeek === 6 && currentDays.length === 7) {
+      rawWeeks.push(currentDays);
+      currentDays = [];
+    }
+
+    currentDate.setDate(currentDate.getDate() + 1);
+  }
+
+  if (currentDays.length > 0) {
+    while (currentDays.length < 7) {
+      currentDays.push({
+        dayOfWeek: currentDays.length,
+        count: 0,
+        date: "",
+      });
+    }
+    rawWeeks.push(currentDays);
+  }
+
+  // Keep only weeks that contain at least one weekday (Mon-Fri) inside this month
+  const heatmap: HeatmapData[] = rawWeeks
+    .filter((days) =>
+      days.some((d) => d.dayOfWeek >= 1 && d.dayOfWeek <= 5 && d.date !== "")
+    )
+    .map((days, idx) => ({ week: idx + 1, days }));
+
+  return { topEntries, bottomEntries, heatmap };
+};
+
 const searchPRsCreatedBetween = async (
   githubToken: string,
   login: string,
   start: Date,
-  end: Date
+  end: Date,
+  signal?: AbortSignal
 ): Promise<PullRequest[]> => {
   const query = `type:pr user:${login} created:${toSearchDate(start)}..${toSearchDate(end)}`;
   const fetchPage = async (page: number) => {
@@ -69,6 +176,7 @@ const searchPRsCreatedBetween = async (
           Authorization: `token ${githubToken}`,
           Accept: "application/vnd.github.v3+json",
         },
+        signal,
       }
     );
     if (!response.ok) {
@@ -83,12 +191,13 @@ const searchPRsCreatedBetween = async (
   // Too many results for one query: split the range in two (both bounds are inclusive).
   if (first.total_count > SEARCH_RESULT_CAP && rangeMs > 1000) {
     const mid = new Date(start.getTime() + Math.floor(rangeMs / 2000) * 1000);
-    const left = await searchPRsCreatedBetween(githubToken, login, start, mid);
+    const left = await searchPRsCreatedBetween(githubToken, login, start, mid, signal);
     const right = await searchPRsCreatedBetween(
       githubToken,
       login,
       new Date(mid.getTime() + 1000),
-      end
+      end,
+      signal
     );
     return [...left, ...right];
   }
@@ -118,9 +227,14 @@ const Index = () => {
   const [selectedContributor, setSelectedContributor] =
     useState<LeaderboardEntry | null>(null);
   const [selectedCreator, setSelectedCreator] = useState<PRCreator | null>(null);
+  const [selectedMonth, setSelectedMonth] = useState<MonthSelection>(getCurrentMonth);
   const [isLoading, setIsLoading] = useState(false);
+  const [isMonthlyLoading, setIsMonthlyLoading] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const previousPrCountRef = useRef<number | null>(null);
+  const monthlyCacheRef = useRef<Map<string, PullRequest[]>>(new Map());
+  const monthlyAbortRef = useRef<AbortController | null>(null);
+  const userLoginRef = useRef<string | null>(null);
 
   // Load token from localStorage on mount
   useEffect(() => {
@@ -128,8 +242,11 @@ const Index = () => {
     if (savedToken) {
       setToken(savedToken);
       fetchPRs(savedToken, false);
-      fetchMonthlyLeaderboard(savedToken);
+      fetchMonthlyLeaderboard(savedToken, getCurrentMonth());
     }
+    return () => {
+      monthlyAbortRef.current?.abort();
+    };
   }, []);
 
   const playBeep = (force = false) => {
@@ -224,124 +341,93 @@ const Index = () => {
     }
   };
 
-  const fetchMonthlyLeaderboard = async (githubToken: string) => {
+  const applyMonthlyPRs = (allPRs: PullRequest[], targetMonth: MonthSelection) => {
+    setMonthlyPRs(allPRs);
+    const { topEntries, bottomEntries, heatmap } = buildMonthlyStats(
+      allPRs,
+      targetMonth
+    );
+    setTopLeaderboard(topEntries);
+    setBottomLeaderboard(bottomEntries);
+    setHeatmapData(heatmap);
+  };
+
+  const fetchMonthlyLeaderboard = async (
+    githubToken: string,
+    targetMonth: MonthSelection,
+    options?: { forceRefresh?: boolean }
+  ) => {
+    monthlyAbortRef.current?.abort();
+    const cacheKey = getMonthKey(targetMonth);
+
+    if (!options?.forceRefresh && monthlyCacheRef.current.has(cacheKey)) {
+      applyMonthlyPRs(monthlyCacheRef.current.get(cacheKey)!, targetMonth);
+      setIsMonthlyLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    monthlyAbortRef.current = controller;
+    setIsMonthlyLoading(true);
+
     try {
+      let login = userLoginRef.current;
+      if (!login) {
+        const userResponse = await fetch("https://api.github.com/user", {
+          headers: {
+            Authorization: `token ${githubToken}`,
+            Accept: "application/vnd.github.v3+json",
+          },
+          signal: controller.signal,
+        });
+
+        if (!userResponse.ok) {
+          throw new Error(`Failed to fetch user (${userResponse.status})`);
+        }
+
+        const user = await userResponse.json();
+        login = user.login as string;
+        userLoginRef.current = login;
+      }
+
       const now = new Date();
-      const firstDayOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+      const rangeStart = new Date(targetMonth.year, targetMonth.month, 1, 0, 0, 0, 0);
+      const rangeEnd = isCurrentMonth(targetMonth)
+        ? now
+        : new Date(targetMonth.year, targetMonth.month + 1, 0, 23, 59, 59, 999);
 
-      const userResponse = await fetch("https://api.github.com/user", {
-        headers: {
-          Authorization: `token ${githubToken}`,
-          Accept: "application/vnd.github.v3+json",
-        },
-      });
-
-      if (!userResponse.ok) return;
-      
-      const user = await userResponse.json();
-      
-      // Fetch all PRs created this month (splits the range to bypass the 1000-result cap)
+      // Fetch all PRs created in the selected month (splits the range to bypass the 1000-result cap)
       const fetched = await searchPRsCreatedBetween(
         githubToken,
-        user.login,
-        firstDayOfMonth,
-        now
+        login,
+        rangeStart,
+        rangeEnd,
+        controller.signal
       );
+
+      if (controller.signal.aborted) return;
+
       // Dedupe in case a PR shows up in two sub-ranges
       const allPRs = Array.from(new Map(fetched.map((pr) => [pr.id, pr])).values());
-
-      setMonthlyPRs(allPRs);
-      
-      // Count PRs by creator
-      const creatorsMap = new Map<string, LeaderboardEntry>();
-      allPRs.forEach((pr: PullRequest) => {
-        const login = pr.user.login;
-        if (creatorsMap.has(login)) {
-          creatorsMap.get(login)!.prCount++;
-        } else {
-          creatorsMap.set(login, {
-            login,
-            avatar_url: pr.user.avatar_url,
-            prCount: 1,
-          });
-        }
-      });
-      
-      // Sort by PR count
-      const sortedLeaderboard = Array.from(creatorsMap.values())
-        .sort((a, b) => b.prCount - a.prCount);
-      
-      // Show everyone: top list descending, least busy list ascending
-      const topEntries = sortedLeaderboard;
-      const bottomEntries = sortedLeaderboard.length > 1
-        ? [...sortedLeaderboard].reverse()
-        : [];
-      
-      setTopLeaderboard(topEntries);
-      setBottomLeaderboard(bottomEntries);
-      
-      // Calculate heatmap data
-      const today = new Date();
-      const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
-      const monthEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-      
-      // Create a map of date to PR count
-      const prCountByDate = new Map<string, number>();
-      allPRs.forEach((pr: PullRequest) => {
-        const createdAt = new Date(pr.created_at);
-        const dateKey = createdAt.toISOString().split('T')[0];
-        prCountByDate.set(dateKey, (prCountByDate.get(dateKey) || 0) + 1);
-      });
-      
-      // Build heatmap data structure (weeks x days)
-      const heatmap: HeatmapData[] = [];
-      let currentDate = new Date(monthStart);
-      let weekNumber = 1;
-      let currentWeek: HeatmapData = { week: weekNumber, days: [] };
-      
-      // Fill in empty days before the first day of month
-      const firstDayOfWeek = monthStart.getDay();
-      for (let i = 0; i < firstDayOfWeek; i++) {
-        currentWeek.days.push({ dayOfWeek: i, count: 0, date: '' });
-      }
-      
-      while (currentDate <= monthEnd) {
-        const dayOfWeek = currentDate.getDay();
-        const dateKey = currentDate.toISOString().split('T')[0];
-        const count = prCountByDate.get(dateKey) || 0;
-        
-        currentWeek.days.push({
-          dayOfWeek,
-          count,
-          date: dateKey,
-        });
-        
-        // Start new week on Sunday (day 0)
-        if (dayOfWeek === 6 && currentWeek.days.length === 7) {
-          heatmap.push(currentWeek);
-          weekNumber++;
-          currentWeek = { week: weekNumber, days: [] };
-        }
-        
-        currentDate.setDate(currentDate.getDate() + 1);
-      }
-      
-      // Add the last partial week if it exists
-      if (currentWeek.days.length > 0) {
-        // Fill remaining days
-        while (currentWeek.days.length < 7) {
-          currentWeek.days.push({ 
-            dayOfWeek: currentWeek.days.length, 
-            count: 0, 
-            date: '' 
-          });
-        }
-        heatmap.push(currentWeek);
-      }
-      
-      setHeatmapData(heatmap);
+      monthlyCacheRef.current.set(cacheKey, allPRs);
+      applyMonthlyPRs(allPRs, targetMonth);
     } catch (error) {
+      if (
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === "AbortError")
+      ) {
+        return;
+      }
       console.error("Failed to fetch leaderboard:", error);
+      toast({
+        title: "Error",
+        description: `Failed to load PR data for ${formatMonthLabel(targetMonth)}`,
+        variant: "destructive",
+      });
+    } finally {
+      if (monthlyAbortRef.current === controller) {
+        setIsMonthlyLoading(false);
+      }
     }
   };
 
@@ -361,6 +447,7 @@ const Index = () => {
       }
 
       const user = await userResponse.json();
+      userLoginRef.current = user.login;
 
       // Get all open pull requests in repositories owned by the token's account
       let allItems: PullRequest[] = [];
@@ -487,14 +574,25 @@ const Index = () => {
     }
   };
 
+  const handleMonthChange = (nextMonth: MonthSelection) => {
+    setSelectedMonth(nextMonth);
+    setSelectedContributor(null);
+    if (token) {
+      fetchMonthlyLeaderboard(token, nextMonth);
+    }
+  };
+
   const handleRefresh = () => {
     if (token) {
       fetchPRs(token);
-      fetchMonthlyLeaderboard(token);
+      fetchMonthlyLeaderboard(token, selectedMonth, { forceRefresh: true });
     }
   };
 
   const handleLogout = () => {
+    monthlyAbortRef.current?.abort();
+    monthlyCacheRef.current.clear();
+    userLoginRef.current = null;
     setToken("");
     setPrCount(null);
     setPrCreators([]);
@@ -505,6 +603,8 @@ const Index = () => {
     setOpenPRs([]);
     setSelectedContributor(null);
     setSelectedCreator(null);
+    setSelectedMonth(getCurrentMonth());
+    setIsMonthlyLoading(false);
     previousPrCountRef.current = null;
     
     // Clear token from localStorage
@@ -526,6 +626,18 @@ const Index = () => {
 
     return () => clearInterval(interval);
   }, [token]);
+
+  const viewingCurrentMonth = isCurrentMonth(selectedMonth);
+  const selectedMonthLabel = formatMonthLabel(selectedMonth);
+  const leaderboardPeriodLabel = viewingCurrentMonth
+    ? "this month"
+    : `in ${selectedMonthLabel}`;
+  const heatmapPeriodLabel = viewingCurrentMonth
+    ? "This Month"
+    : selectedMonthLabel;
+  const contributorDialogDescription = viewingCurrentMonth
+    ? "Pull requests opened this month in your repositories"
+    : `Pull requests opened in ${selectedMonthLabel} in your repositories`;
 
   return (
     <div className="min-h-screen bg-background p-6 relative overflow-hidden">
@@ -551,51 +663,60 @@ const Index = () => {
       )}
       
       {prCount !== null && (
-        <div className="fixed top-6 right-6 flex gap-3 z-10">
-          <ThemeSelector />
-          <div className="flex items-center gap-2 bg-background border rounded-md px-3 py-2">
-            <Checkbox 
-              id="sound-toggle"
-              checked={soundEnabled}
-              onCheckedChange={(checked) => setSoundEnabled(checked as boolean)}
+        <div className="fixed top-6 left-6 right-6 flex flex-wrap items-center justify-between gap-3 z-10 pointer-events-none">
+          <div className="pointer-events-auto">
+            <MonthSelector
+              value={selectedMonth}
+              onChange={handleMonthChange}
+              isLoading={isMonthlyLoading}
             />
-            <Label 
-              htmlFor="sound-toggle" 
-              className="text-sm cursor-pointer flex items-center gap-1"
-            >
-              <Volume2 className="w-4 h-4" />
-              Sound
-            </Label>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => playBeep(true)}
-            className="gap-2"
-            title="Preview the current theme's notification sound"
-          >
-            <Play className="w-4 h-4" />
-            Play
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleRefresh}
-            disabled={isLoading}
-            className="gap-2"
-          >
-            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-            Refresh
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleLogout}
-            className="gap-2"
-          >
-            <LogOut className="w-4 h-4" />
-            Logout
-          </Button>
+          <div className="flex flex-wrap items-center gap-3 pointer-events-auto">
+            <ThemeSelector />
+            <div className="flex items-center gap-2 bg-background border rounded-md px-3 py-2">
+              <Checkbox 
+                id="sound-toggle"
+                checked={soundEnabled}
+                onCheckedChange={(checked) => setSoundEnabled(checked as boolean)}
+              />
+              <Label 
+                htmlFor="sound-toggle" 
+                className="text-sm cursor-pointer flex items-center gap-1"
+              >
+                <Volume2 className="w-4 h-4" />
+                Sound
+              </Label>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => playBeep(true)}
+              className="gap-2"
+              title="Preview the current theme's notification sound"
+            >
+              <Play className="w-4 h-4" />
+              Play
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleRefresh}
+              disabled={isLoading || isMonthlyLoading}
+              className="gap-2"
+            >
+              <RefreshCw className={`w-4 h-4 ${isLoading || isMonthlyLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleLogout}
+              className="gap-2"
+            >
+              <LogOut className="w-4 h-4" />
+              Logout
+            </Button>
+          </div>
         </div>
       )}
       
@@ -603,8 +724,12 @@ const Index = () => {
         <Landing>
           <TokenInput
             onSubmit={(t) => {
+              monthlyCacheRef.current.clear();
+              userLoginRef.current = null;
+              const initialMonth = getCurrentMonth();
+              setSelectedMonth(initialMonth);
               fetchPRs(t);
-              fetchMonthlyLeaderboard(t);
+              fetchMonthlyLeaderboard(t, initialMonth);
             }}
             isLoading={isLoading}
           />
@@ -617,13 +742,19 @@ const Index = () => {
                 topEntries={topLeaderboard}
                 bottomEntries={bottomLeaderboard}
                 onSelectContributor={setSelectedContributor}
+                periodLabel={leaderboardPeriodLabel}
+                isLoading={isMonthlyLoading}
               />
             </div>
           </div>
           
           <div className="flex justify-center border-r pr-6">
             <div className="w-full max-w-lg">
-              <PRHeatmap data={heatmapData} />
+              <PRHeatmap
+                data={heatmapData}
+                periodLabel={heatmapPeriodLabel}
+                isLoading={isMonthlyLoading}
+              />
             </div>
           </div>
           
@@ -644,6 +775,7 @@ const Index = () => {
         prs={monthlyPRs.filter(
           (pr) => pr.user.login === selectedContributor?.login
         )}
+        description={contributorDialogDescription}
         onOpenChange={(open) => {
           if (!open) setSelectedContributor(null);
         }}
